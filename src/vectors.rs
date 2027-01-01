@@ -634,7 +634,8 @@ impl Worker {
             runtime.pending.store(0, std::sync::atomic::Ordering::Relaxed);
             return Some((false, false));
         };
-        let mut memories = store.list_memories().ok()?;
+        let _activity = store.dream.busy(false);
+        let mut memories = store.visible_memories().ok()?;
         memories.retain(|m| {
             m.status == MemoryStatus::Active && m.title.len() + m.content.len() + 1 <= MAX_BYTES
         });

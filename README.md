@@ -1,6 +1,9 @@
+> **Augustine-C 的 Windows x64 集成预览 0.4.13-codex-dreaming.1**
+> 本构建来自个人 Fork，默认使用独立数据目录和端口，关闭自动检查更新。下载、验证、数据隔离和已知限制见 [PREVIEW.md](PREVIEW.md)。
+
 # 连连看 (linklink)
 
-纯 Rust 实现的本地 Agent 记忆桌面应用与服务（支持 OpenCode v2 / Grok Build / 通用 JSON 历史导入），编译为单个自包含 Windows 可执行文件（`linklink.exe`）。
+纯 Rust 实现的本地 Agent 记忆桌面应用与服务（支持 OpenCode v2 / Grok Build / Codex / 通用 JSON 历史导入），编译为单个自包含 Windows 可执行文件（`linklink.exe`）。
 
 ## v0.2.0 核心特性
 
@@ -13,10 +16,11 @@
 - **只读历史对话导入**：
   - **OpenCode v2**：只读模式直接读取本地 `opencode.db` SQLite 数据库。
   - **Grok Build**：优先只读扫描 `~/.grok/agent-host-daemon/`（`projects/<项目>/agent-transcripts/<会话>/<会话>.jsonl` 转录 + `sessions/<会话>/meta.json` 元数据），旧版 `sessions/<项目>/<会话>/summary.json` 与 `updates.jsonl` 作为兼容回退。自动检查 `GROK_HOME`、`%USERPROFILE%\.grok` 等候选位置，也可在导入窗口手动选择目录。
+  - **Codex** 支持 CLI 和桌面端写到本机的 rollout JSONL，包括已归档会话。
   - **通用 JSON**：支持导入自定义会话 JSON 文件。
   - 支持按项目/时间范围筛选、去重（按来源与会话 ID 幂等跳过）、敏感信息脱敏、后台限速抽取队列与实时进度条。
 - **模型与语义关联**：设置「模型」共用 Base URL、API Key 和 Max Tokens。摘要模型用于记忆抽取和关系判定。Embedding 模型选填，留空则不使用语义关联；填写后保存或启动时探测一次，可用则自动启用向量索引、查询混合检索、图谱语义相近边和关系判定。服务暂时不可用时回退到关键词检索，并在后台退避重试。维度自动识别，默认 4096。v0.4.8 若在单独的 embedding 配置里写了模型名，会迁移到 Embedding 模型，原来单独的地址和密钥不再使用。
-- **可视化模型设置（无需重启）**：点击右上角设置图标即可配置 OpenAI 兼容 LLM 接口（Base URL / Model / API Key / Max Tokens），支持一键测试连接，保存后立即写入 `~/.linklink/config.toml` 并唤醒后台整理任务。
+- **可视化模型设置（无需重启）**：点击右上角设置图标即可配置 OpenAI 兼容 LLM 接口（Base URL / Model / API Key / Max Tokens），支持一键测试连接，保存后立即写入 `~/.linklink-codex-dreaming-preview/config.toml` 并唤醒后台整理任务。
 - **单文件、零运行时依赖**：静态链接 CRT（`+crt-static`），内置 `redb` 存储与 `jieba-rs` 检索，无需安装 Node、Python 或外部数据库。
 
 ## 快速开始（Windows）
@@ -24,7 +28,7 @@
 1. 从 [GitHub Releases](https://github.com/AiXiGua/linklink/releases) 下载最新的 `linklink.exe`。
 2. 双击 `linklink.exe` 打开连连看桌面窗口：
    - 首次打开可点击右上角 **设置** 配置你的 OpenAI 兼容 LLM 接口（未配置时也能浏览演示图谱与检索已有记忆）。
-   - 点击 **导入历史** 可一键扫描并导入本机 OpenCode / Grok Build 历史对话。
+   - 点击 **导入历史** 可一键扫描并导入本机 OpenCode / Grok Build / Codex 历史对话。
 3. 如需接入 OpenCode v2 自动采集与 MCP 按需查询，在终端运行一次：
    ```powershell
    .\linklink.exe install
@@ -35,13 +39,35 @@
 
 ```powershell
 linklink.exe                # 启动服务并打开原生桌面窗口
-linklink.exe serve          # 仅在后台运行 HTTP 服务（默认 http://127.0.0.1:3320）
+linklink.exe serve          # 仅在后台运行 HTTP 服务（默认 http://127.0.0.1:13320）
 linklink.exe install        # 安装 OpenCode v2 插件与 MCP 配置
 linklink.exe uninstall      # 卸载插件与 MCP 配置（保留本地记忆数据）
 linklink.exe mcp            # 以 stdio 模式运行 MCP 服务
 linklink.exe import --source opencode --dry-run   # 预检可导入的 OpenCode 历史会话
-linklink.exe import --source grok-build           # 导入 Grok Build 历史会话
+linklink.exe import --source grok_build           # 导入 Grok Build 历史会话
 ```
+
+### 导入 Codex 历史
+
+在 **导入历史** 中勾选 **Codex**（默认未勾选）。使用 CLI 前先退出正在使用同一数据库的 Linklink 服务。
+
+```powershell
+linklink.exe import --source codex --dry-run
+linklink.exe import --source codex --since-days 30
+linklink.exe import --source codex --codex-home "D:\CodexData"
+```
+
+手动路径优先，其次为 `CODEX_HOME`，最后为用户主目录下的 `.codex`。扫描 `sessions` 和 `archived_sessions` 下的 `rollout-*.jsonl`，也可单独指定这两个目录之一。CLI 默认来源 `all` 包含 Codex。项目取工作目录末段，历史 MCP 可用 `source="codex"` 筛选。
+
+每次扫描重新读取文件，增量写入变化的消息。尾行未写完可在补齐后重新导入。分叉会话根据 `history_base` 读取指定序号之前的父记录。父文件缺失时保留子消息并在标题标记 `[partial]`，补齐后可重新导入。兼容[新版记录器](https://github.com/openai/codex/blob/main/codex-rs/rollout/src/recorder.rs)和[早期扁平格式](https://github.com/openai/codex/blob/rust-v0.10.0/codex-rs/core/src/rollout.rs)，早期消息没有独立时间时从会话时间起按顺序递增毫秒。仅支持本地未压缩的 JSONL。
+
+扫描预览和正文会脱敏，规则无法识别所有手工粘贴的秘密。导入后会进入现有记忆提取队列，服务可能按设置将正文发送给模型提供方。仅预检请使用 `--dry-run`。
+
+## 记忆整理与空闲调度
+
+点击桌面顶栏的「记忆整理」查看临时问答、恢复误判、复核清理建议，或浏览同项目的主题归纳。默认只为新整理任务运行本地规则。模型归纳和按项目发送脱敏问答片段需要分别开启。原有抽取和向量设置独立生效。
+
+历史 MCP 默认排除临时轮次，传 `quality=all` 可查完整记录。详见 [Dreaming 使用说明、数据边界与验证](DREAMING.md)。
 
 ## 给 Agent 接入只读历史会话查询
 
@@ -81,7 +107,7 @@ args = ["mcp", "--history-only", "--project", "my-project"]
 | 严格查原文子串，不调用向量模型 | `{"query":"TQ-4317","mode":"literal"}` |
 
 - 分类沿用记忆的 `preference`（偏好）、`decision`（决策）、`convention`（约定）、`pitfall`（踩坑）、`todo`（待办）。每条会话可有多个类别。只统计同项目、有效且当前 `source_session_id` 指向该会话的记忆，不推测合并前旧来源的类别。没有这样的记忆就列为 `unclassified`。分类随记忆变更更新，不写回原始会话。
-- `kind` 和 `tag` 筛选会话，同时指定时要求同一条记忆满足两项。标签按完整值匹配，英文字母忽略大小写。可再用 `source` 限定 `opencode`、`grok_build` 等来源。只传分类或标签时，每条符合条件的会话返回一次。
+- `kind` 和 `tag` 筛选会话，同时指定时要求同一条记忆满足两项。标签按完整值匹配，英文字母忽略大小写。可再用 `source` 限定 `codex`、`opencode`、`grok_build` 等来源。只传分类或标签时，每条符合条件的会话返回一次。
 - 结果中的 `session_kinds` 和 `session_tags` 描述会话。只有 `field=memory` 表示命中了抽取记忆，其 `kind`、`tags`、`memory_id` 指向该条记忆。请勿把记忆摘要当作用户原话。只有 `field=message` 直接提供消息定位。`session_counts_by_kind` 对全部命中会话按类别分别去重，一个会话可能计入多类。
 - 默认 `mode=hybrid` 按字面命中、向量相似、双语技术概念、分词命中依次优先，`match` 分别为 `literal`、`embedding`、`concept`、`keywords`。同一层内优先高相似度，再按最近更新的会话排序。编号如 TQ-4317 优先完整匹配。`embedding_used` 表示本次是否拿到了查询向量，`similarity` 是对应方法的相似度，不能当作事实置信度。向量余弦阈值 `min_similarity` 默认 0.55，可在 0.3 到 1 之间调节，不改变记忆图谱的阈值。
 - 关键词最多 128 字符。用 `next_offset` 作为下一次搜索的 `offset`，最大起点 10000，若 `truncated=true` 请缩小范围。两个工具均默认每页 8 条，可设 1 到 20 条。搜索按需扫描，大库建议限定项目。
@@ -106,10 +132,10 @@ $env:LINKLINK_HISTORY_LOCAL_URL = 'http://127.0.0.1:8000/v1'
 
 ## 配置与环境变量
 
-配置文件位于 `~/.linklink/config.toml`，也可通过应用内设置面板直接修改，或使用环境变量覆盖：
+配置文件位于 `~/.linklink-codex-dreaming-preview/config.toml`，也可通过应用内设置面板直接修改，或使用环境变量覆盖：
 
-- `LINKLINK_DATA_DIR`：自定义数据目录（默认 `~/.linklink`）
-- `LINKLINK_PORT`：监听端口（默认 `3320`）
+- `LINKLINK_DATA_DIR`：自定义数据目录（默认 `~/.linklink-codex-dreaming-preview`）
+- `LINKLINK_PORT`：监听端口（默认 `13320`）
 - `LINKLINK_LLM_BASE_URL` / `LINKLINK_LLM_MODEL` / `LINKLINK_LLM_API_KEY` / `LINKLINK_LLM_MAX_TOKENS`：LLM 接口配置
 - `LINKLINK_DEBOUNCE_SECS`：轮次结束后的抽取去抖秒数（默认 `6`）
 

@@ -261,6 +261,7 @@ pub struct ScoredSession {
 }
 
 pub struct SearchIndex {
+    pub(crate) hidden: HashSet<String>,
     memories: HashMap<String, (Memory, IndexedDoc)>,
     sessions: HashMap<String, (Session, IndexedDoc)>,
     mem_df: HashMap<String, usize>,
@@ -272,6 +273,7 @@ pub struct SearchIndex {
 impl SearchIndex {
     pub fn rebuild(memories: Vec<Memory>, sessions: Vec<Session>) -> Self {
         let mut idx = Self {
+            hidden: HashSet::new(),
             memories: HashMap::new(),
             sessions: HashMap::new(),
             mem_df: HashMap::new(),
@@ -293,6 +295,7 @@ impl SearchIndex {
 
     pub fn upsert_memory(&mut self, memory: Memory) {
         let doc = IndexedDoc::from_memory(&memory);
+        self.hidden.remove(&memory.id);
         self.memories.insert(memory.id.clone(), (memory, doc));
         self.recompute_stats();
     }
@@ -362,6 +365,7 @@ impl SearchIndex {
             let mut list: Vec<ScoredMemory> = self
                 .memories
                 .values()
+                .filter(|(m, _)| !self.hidden.contains(&m.id))
                 .filter(|(m, _)| include_superseded || m.status == MemoryStatus::Active)
                 .filter(|(m, _)| kind.map(|k| m.kind == k).unwrap_or(true))
                 .filter(|(m, _)| {
@@ -395,6 +399,7 @@ impl SearchIndex {
 
         let mut results = Vec::new();
         for (mem, doc) in self.memories.values() {
+            if self.hidden.contains(&mem.id) { continue; }
             if !include_superseded && mem.status != MemoryStatus::Active {
                 continue;
             }
@@ -612,7 +617,7 @@ impl SearchIndex {
         let mut scored: Vec<(f64, Memory)> = Vec::new();
 
         for (m, doc) in self.memories.values() {
-            if m.id == target.id || m.status != MemoryStatus::Active {
+            if self.hidden.contains(&m.id) || m.id == target.id || m.status != MemoryStatus::Active {
                 continue;
             }
             let mut score = 0.0;

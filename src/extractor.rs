@@ -180,7 +180,10 @@ pub async fn process_job(
     let Some(mut session) = state.store.get_session(&job.session_id)? else {
         return Ok(());
     };
-    let messages = state.store.list_session_messages(&job.session_id)?;
+    let mut messages = state.store.list_session_messages(&job.session_id)?;
+    let turns = state.store.dream_turns(&session, &messages)?;
+    let excluded = crate::store::dream::transient_ids(&turns);
+    messages.retain(|m| !excluded.contains(m.id.as_str()));
     if messages.is_empty() {
         return Ok(());
     }

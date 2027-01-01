@@ -242,3 +242,195 @@ async fn read_only_history_is_scoped_and_searches_unextracted_turns() {
         assert_eq!(denied["isError"], true);
     }
 }
+
+#[tokio::test]
+async fn codex_cli_then_desktop_incremental_import_and_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let base = format!("http://127.0.0.1:{port}/api");
+    std::fs::write(
+        temp.path().join("config.toml"),
+        "auto_check_updates = false\n[llm]\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key = \"\"\n",
+    )
+    .unwrap();
+    let command = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_linklink"));
+        c.env("LINKLINK_DATA_DIR", temp.path())
+            .env("LINKLINK_PORT", port.to_string())
+            .env("HOME", temp.path())
+            .env("CODEX_HOME", temp.path().join("empty"))
+            .env_remove("LINKLINK_LLM_API_KEY")
+            .env_remove("LINKLINK_LLM_BASE_URL");
+        c
+    };
+    let home = temp.path().join("custom");
+    let active = home.join("sessions/2026/04/01");
+    let archive = home.join("archived_sessions");
+    std::fs::create_dir_all(&active).unwrap();
+    std::fs::create_dir_all(&archive).unwrap();
+    std::fs::write(
+        archive.join("rollout-2026-04-01T00-00-00-parent_physical.jsonl"),
+        include_str!("fixtures/codex-parent.jsonl"),
+    )
+    .unwrap();
+    let file = active.join("rollout-child.jsonl");
+    let fixture = include_str!("fixtures/codex-child.jsonl");
+    std::fs::write(&file, format!("{fixture}{{\"ordinal\":12,")).unwrap();
+    for (index, args) in [vec!["--dry-run"], vec![], vec![]].into_iter().enumerate() {
+        let result = command()
+            .env("CODEX_HOME", &home)
+            .args(["import", "--source", "codex"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let output = String::from_utf8(result.stdout).unwrap();
+        assert!(
+            output.contains(if index == 2 {
+                "已导入 2 条"
+            } else {
+                "新增 2 条"
+            }),
+            "{output}"
+        );
+    }
+    let archived = archive.join("rollout-child.jsonl");
+    std::fs::rename(&file, &archived).unwrap();
+    std::fs::write(&file, fixture).unwrap();
+    std::fs::OpenOptions::new().append(true).open(&archived).unwrap()
+        .write_all(r#""timestamp":"2026-04-01T00:00:06Z","type":"event_msg","payload":{"type":"agent_message","message":"再见"}}"#.as_bytes()).unwrap();
+    let mut server = Server(
+        command()
+            .arg("serve")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    for _ in 0..150 {
+        assert!(server.0.try_wait().unwrap().is_none());
+        if http.get(format!("{base}/health")).send().await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let scan: Value = http
+        .get(format!("{base}/import/scan"))
+        .query(&[("codex_home", &home)])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let src = scan["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["source"] == "codex")
+        .unwrap();
+    assert_eq!(src["new_count"], 1);
+    assert_eq!(src["preview"][0]["message_count_hint"], 4);
+    assert!(!src.to_string().contains("hidden"));
+    http.post(format!("{base}/import/start"))
+        .json(&json!({"sources":["codex"],"codex_home":home}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    for _ in 0..100 {
+        let status: Value = http
+            .get(format!("{base}/import/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if status["status"] != "running" {
+            assert_eq!(status["imported"], 1, "{status}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let dreaming = format!("{base}/dreaming");
+    let initial: Value = http
+        .get(&dreaming)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["settings"]["memories"], false);
+    assert_eq!(initial["settings"]["projects"], json!([]));
+    assert!(initial["pending"].as_u64().unwrap() >= 2);
+    http.post(&dreaming)
+        .json(&json!({"action":"run"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut report = initial;
+    for _ in 0..200 {
+        report = http
+            .get(&dreaming)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if report["pending"] == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(report["pending"], 0, "{report}");
+    assert_eq!(report["progress"]["calls"], 0);
+    assert_eq!(report["processed"], 4);
+    let id = "imp_codex_child";
+    http.post(format!("{base}/memories"))
+        .json(&json!({"source_session_id":id,"project":"sample",
+        "kind":"decision","title":"记录","content":"分类测试","tags":["cx"]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let out = rpc(
+        command(),
+        &["--history-only", "--project", "sample"],
+        vec![
+            call(
+                "session_search",
+                json!({"query":"CX4317","source":"codex","kind":"decision","tag":"cx"}),
+            ),
+            call("session_read", json!({"session_id":id})),
+        ],
+    );
+    assert_eq!(
+        out[0]["structuredContent"]["items"][0]["session_id"], id,
+        "{out:?}"
+    );
+    let data = &out[1]["structuredContent"];
+    assert_eq!(data["session"]["source"], "codex");
+    assert!(!data.to_string().contains("hidden"));
+    assert!(!data.to_string().contains("excluded"));
+    assert_eq!(data["items"].as_array().unwrap().len(), 4);
+    assert_eq!(data["items"][1]["content"], "完成");
+    assert_eq!(data["items"][2]["content"], "继续");
+    assert_eq!(data["items"][3]["content"], "再见");
+    assert!(data["items"][0]["quality_reason"].is_string());
+    assert!(data["items"][3]["quality_reason"].is_string());
+}

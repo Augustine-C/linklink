@@ -46,7 +46,7 @@ fn visible(s: &Session, project: Option<&str>) -> bool {
 }
 
 // A session ID can itself contain ':'. Never rely solely on the key prefix.
-fn visit_messages(
+pub(super) fn visit_messages(
     tx: &redb::ReadTransaction,
     id: &str,
     mut visit: impl FnMut(usize, Message) -> bool,
@@ -117,6 +117,7 @@ impl Query {
                 if !visible(&s, project) {
                     return Err(Error::NotFound);
                 }
+                let turns = super::dream::quality(&tx, &s.id).map_err(|_| Error::Database)?;
                 let mut next = Value::Null;
                 let mut budget = 12000usize;
                 let mut invalid = false;
@@ -138,8 +139,9 @@ impl Query {
                     }
                     let length = text.chars().count();
                     budget -= length;
+                    let mark = turns.iter().find(|t| t.ids.contains(&m.id));
                     items.push(
-                        json!({"message_id":m.id,"role":m.role,"created_at":m.created_at,
+                        json!({"quality":mark.map_or("uncertain",|t|t.quality.as_str()),"quality_reason":mark.map(|t|&t.reason),"message_id":m.id,"role":m.role,"created_at":m.created_at,
                         "offset":i,"char_offset":start,"content":text}),
                     );
                     if chars.next().is_some() {

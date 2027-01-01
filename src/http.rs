@@ -29,6 +29,7 @@ struct WebAssets;
 
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
+        .merge(crate::store::dream::routes())
         .route("/health", get(health))
         .route("/ingest", post(ingest))
         .route("/memories", get(list_memories).post(create_memory_api))
@@ -55,7 +56,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/queue/progress", get(queue_progress))
         .route("/import/cancel", post(import_cancel))
         .route("/import/pick-path", post(import_pick_path))
-        .route("/events", get(sse_events));
+        .route("/events", get(sse_events))
+        .layer(middleware::from_fn_with_state(state.clone(), crate::store::dream::track));
 
     Router::new()
         .nest("/api", api)
@@ -193,6 +195,7 @@ async fn update_llm_settings(
 
     let updated_cfg = {
         let mut cfg = state.config.write().unwrap();
+        state.store.dream.interrupt();
         cfg.llm.base_url = base_url;
         cfg.llm.model = model;
         if req.clear_api_key.unwrap_or(false) {
@@ -209,6 +212,7 @@ async fn update_llm_settings(
         if let Some(embedding_model) = req.embedding_model {
             cfg.llm.embedding_model = embedding_model.trim().to_string();
         }
+        state.store.check_provider(&cfg).map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"无法更新整理授权".to_string()))?;
         cfg.clone()
     };
 
@@ -663,6 +667,8 @@ struct ListMemoriesQuery {
     #[serde(default)]
     include_superseded: bool,
     #[serde(default)]
+    include_hidden: bool,
+    #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
     demo: bool,
@@ -693,7 +699,12 @@ async fn list_memories(
         )
     } else {
         let vector = state.vectors.query(&params.q).await;
-        let idx = state.search.read().unwrap();
+        let temp;
+        let index = state.search.read().unwrap();
+        let idx = if params.include_hidden {
+            temp = crate::search::SearchIndex::rebuild(state.store.list_memories().unwrap_or_default(), vec![]);
+            &temp
+        } else { &*index };
         idx.rank_memories(
             &params.q,
             kind,
@@ -712,7 +723,15 @@ async fn list_memories(
             score: h.score,
         })
         .collect();
-    Json(serde_json::json!({ "items": items, "demo": params.demo }))
+    let insights = if params.demo { vec![] } else {
+        state.store.dream_insights().unwrap_or_default().into_iter().filter(|i|
+            params.project.as_ref().is_none_or(|p| *p == i.project)
+            && kind.is_none_or(|k| i.evidence.iter().any(|e|e.kind==k))
+            && (format!("{} {}",i.title,i.summary).to_lowercase().contains(&params.q.to_lowercase())
+                || i.evidence.iter().any(|e|items.iter().any(|m|m.memory.id==e.memory_id)))
+        ).take(limit).collect()
+    };
+    Json(serde_json::json!({ "items": items, "insights":insights, "demo": params.demo }))
 }
 
 #[derive(Deserialize)]
@@ -821,6 +840,11 @@ async fn get_memory(
         })));
     }
 
+    if id.starts_with("ins_") {
+        let i = state.store.dream_insights().map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e))?
+            .into_iter().find(|i|i.id==id).ok_or((StatusCode::NOT_FOUND,"归纳已失效".to_owned()))?;
+        return Ok(Json(serde_json::json!({"insight":i,"generated":true})));
+    }
     let Some(mem) = state
         .store
         .get_memory(&id)
@@ -902,7 +926,18 @@ async fn list_sessions(
             .search_sessions(&params.q, params.project.as_deref(), limit)
     } else {
         let idx = state.search.read().unwrap();
-        idx.search_sessions(&params.q, params.project.as_deref(), limit)
+        let excluded=state.store.filtered_sessions().unwrap_or_default();
+        idx.search_sessions(&params.q, params.project.as_deref(), limit+excluded.len())
+            .into_iter().filter_map(|mut hit| {
+                if let Some(turns)=excluded.get(&hit.session.id) {
+                    if crate::store::dream::folded(turns) && turns.iter().map(|t|t.ids.len()).sum::<usize>()>=hit.session.message_count { return None; }
+                    let first=turns.iter().find(|t|!t.transient()).map(|t|t.preview.as_str()).unwrap_or("");
+                    hit.session.title=first.to_owned();
+                    hit.session.summary.clear();
+                    if !first.to_lowercase().contains(&params.q.to_lowercase()) {return None}
+                }
+                Some(hit)
+            }).take(limit).collect()
     };
     let items: Vec<serde_json::Value> = hits
         .into_iter()
@@ -1032,7 +1067,7 @@ async fn get_graph(
     let permit = graph_build_limit().acquire().await.ok();
     let built = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mems = state.store.list_memories().unwrap_or_default();
+        let mems = state.store.visible_memories().unwrap_or_default();
         crate::graph::build_indexed_graph(
             &mems,
             params.project.as_deref(),
@@ -1089,7 +1124,7 @@ async fn query_graph(
     let permit = graph_build_limit().acquire().await.ok();
     let built = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mems = state.store.list_memories().unwrap_or_default();
+        let mems = state.store.visible_memories().unwrap_or_default();
         let g = crate::graph::build_indexed_graph(
             &mems,
             params.project.as_deref(),
@@ -1125,13 +1160,15 @@ struct ImportScanQuery {
     #[serde(default)]
     grok_home: Option<String>,
     #[serde(default)]
+    codex_home: Option<String>,
+    #[serde(default)]
     opencode_url: Option<String>,
 }
 
 async fn import_scan(
     State(state): State<AppState>,
     Query(q): Query<ImportScanQuery>,
-) -> impl IntoResponse {
+) -> Result<Json<crate::import::ScanResult>, StatusCode> {
     let since_ms = q
         .since_days
         .filter(|&d| d > 0)
@@ -1140,10 +1177,13 @@ async fn import_scan(
         since_ms,
         opencode_db_path: q.opencode_db_path.filter(|s| !s.trim().is_empty()),
         grok_home: q.grok_home.filter(|s| !s.trim().is_empty()),
+        codex_home: q.codex_home.filter(|s| !s.trim().is_empty()),
         opencode_url: q.opencode_url.filter(|s| !s.trim().is_empty()),
     };
-    let result = state.import_manager.scan(&state.store, &filter);
-    Json(result)
+    let result = tokio::task::spawn_blocking(move || {
+        state.import_manager.scan(&state.store, &filter, "all")
+    }).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(result))
 }
 
 #[derive(Deserialize)]
@@ -1156,6 +1196,8 @@ struct ImportStartRequest {
     opencode_db_path: Option<String>,
     #[serde(default)]
     grok_home: Option<String>,
+    #[serde(default)]
+    codex_home: Option<String>,
     #[serde(default)]
     opencode_url: Option<String>,
     #[serde(default)]
@@ -1174,6 +1216,7 @@ async fn import_start(
         since_ms,
         opencode_db_path: req.opencode_db_path.filter(|s| !s.trim().is_empty()),
         grok_home: req.grok_home.filter(|s| !s.trim().is_empty()),
+        codex_home: req.codex_home.filter(|s| !s.trim().is_empty()),
         opencode_url: req.opencode_url.filter(|s| !s.trim().is_empty()),
     };
     let generic = req.generic_json.filter(|s| !s.trim().is_empty());
@@ -1211,13 +1254,13 @@ async fn import_cancel(State(state): State<AppState>) -> impl IntoResponse {
 
 #[derive(Deserialize)]
 struct PickPathRequest {
-    /// "grok_build" or "opencode"
+    /// "codex", "grok_build" or "opencode"
     #[serde(default)]
     source: String,
 }
 
 /// Opens a native folder picker (Windows) so the user can point the importer at
-/// a Grok Build / OpenCode data directory manually.
+/// a Codex / Grok Build / OpenCode data directory manually.
 async fn import_pick_path(Json(req): Json<PickPathRequest>) -> impl IntoResponse {
     let source = req.source.clone();
     let picked = tokio::task::spawn_blocking(move || pick_folder_native(&source))
@@ -1233,6 +1276,7 @@ async fn import_pick_path(Json(req): Json<PickPathRequest>) -> impl IntoResponse
 #[cfg(windows)]
 fn pick_folder_native(source: &str) -> Result<Option<String>, String> {
     let title = match source {
+        "codex" => "选择 Codex 数据目录（.codex、sessions 或 archived_sessions）",
         "opencode" => "选择 OpenCode 数据目录（包含 opencode.db）或 opencode.db 所在的上级目录",
         _ => "选择 Grok Build 数据目录（.grok 或其中的 sessions 目录）",
     };

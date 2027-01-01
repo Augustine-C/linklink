@@ -29,6 +29,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
   const [selected, setSelected] = useState<Record<string, boolean>>({
     opencode: true,
     grok_build: true,
+    codex: false,
   });
   const [jsonText, setJsonText] = useState('');
   const [runState, setRunState] = useState<ImportRunState | null>(null);
@@ -63,6 +64,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
       const params = new URLSearchParams();
       if (days > 0) params.set('since_days', String(days));
       if (paths.opencode?.trim()) params.set('opencode_db_path', paths.opencode.trim());
+      if (paths.codex?.trim()) params.set('codex_home', paths.codex.trim());
       if (paths.grok_build?.trim()) params.set('grok_home', paths.grok_build.trim());
       const qs = params.toString() ? '?' + params.toString() : '';
       const res = await fetch('/api/import/scan' + qs);
@@ -161,6 +163,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
               .map(([k]) => k),
             since_days: sinceDays > 0 ? sinceDays : null,
             opencode_db_path: customPaths.opencode?.trim() || null,
+            codex_home: customPaths.codex?.trim() || null,
             grok_home: customPaths.grok_build?.trim() || null,
           };
 
@@ -421,7 +424,9 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
                                     if (e.key === 'Escape') setPathEditor(null);
                                   }}
                                   placeholder={
-                                    src.source === 'grok_build'
+                                    src.source === 'codex'
+                                      ? '例如 ~/.codex 或其中的 sessions、archived_sessions 目录'
+                                      : src.source === 'grok_build'
                                       ? '例如 C:\\Users\\用户名\\.grok 或其中的 sessions 目录'
                                       : '例如 C:\\Users\\用户名\\.local\\share\\opencode 或 opencode.db'
                                   }

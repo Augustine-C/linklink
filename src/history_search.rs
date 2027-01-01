@@ -1,6 +1,7 @@
 //! Session categories come exclusively from current memories attributed to
 //! this session and project. A category describes the session, not every turn.
 use super::{metadata, visible, visit_messages, Error, Message, Session};
+use crate::store::dream;
 use crate::{
     model::{Memory, MemoryKind, MemoryStatus},
     redact::redact,
@@ -8,6 +9,16 @@ use crate::{
     vectors,
 };
 use redb::ReadableTable;
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Quality {
+    #[default]
+    Default,
+    All,
+    Transient,
+}
+
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,6 +37,9 @@ pub enum Mode {
 pub struct Search {
     project: Option<String>,
     source: Option<String>,
+    #[serde(default)]
+    quality: Quality,
+    include_insights: Option<bool>,
     limit: Option<usize>,
     #[serde(default)]
     offset: usize,
@@ -46,6 +60,7 @@ pub(super) fn linked(
     let table = tx
         .open_table(super::super::MEMORIES)
         .map_err(|_| Error::Database)?;
+    let hidden = dream::hidden(tx).map_err(|_| Error::Database)?;
     let mut map = BySession::new();
     for row in table.iter().map_err(|_| Error::Database)? {
         let (_, bytes) = row.map_err(|_| Error::Database)?;
@@ -53,7 +68,8 @@ pub(super) fn linked(
         let Some(sid) = m.source_session_id.as_deref() else {
             continue;
         };
-        if m.status != MemoryStatus::Active
+        if hidden.contains(&m.id)
+            || m.status != MemoryStatus::Active
             || sid.is_empty()
             || id.is_some_and(|v| v != sid)
             || project.is_some_and(|p| p != m.project)
@@ -195,7 +211,10 @@ impl Search {
                 .is_none_or(|tag| note.tags.iter().any(|t| t.eq_ignore_ascii_case(tag.trim())))
     }
     pub fn validate(&self) -> Result<(), Error> {
-        if self.query.is_none() && self.tag.is_none() && self.kind.is_none()
+        if self.query.is_none()
+            && self.tag.is_none()
+            && self.kind.is_none()
+            && self.quality != Quality::Transient
             || self
                 .query
                 .as_ref()
@@ -259,7 +278,26 @@ impl Search {
         // session and message order within each relevance tier.
         let mut top = BTreeMap::new();
         let mut total = 0usize;
+        let insights = if hybrid
+            && self.quality != Quality::Transient
+            && self.include_insights.unwrap_or(true)
+            && self.source.is_none()
+        {
+            dream::insights(tx).map_err(|_| Error::Database)?
+        } else {
+            vec![]
+        };
+        let mut reported = BTreeSet::new();
         for s in candidates {
+            let turns = dream::quality(tx, &s.id).map_err(|_| Error::Database)?;
+            let excluded = dream::transient_ids(&turns);
+            if (self.quality == Quality::Default
+                && dream::folded(&turns)
+                && excluded.len() >= s.message_count)
+                || (self.quality == Quality::Transient && excluded.is_empty())
+            {
+                continue;
+            }
             let mut active = notes.remove(&s.id).unwrap_or_default();
             active.retain(|m| m.project == s.project);
             if self.unclassified() {
@@ -273,6 +311,11 @@ impl Search {
             }
             let mut meta = metadata(&s);
             classify(&mut meta, &active);
+            let clean_meta = self.quality == Quality::All || excluded.is_empty();
+            if !clean_meta {
+                meta["title"] = json!("");
+            }
+            meta["transient_turns"] = json!(turns.iter().filter(|t| t.transient()).count());
             let before = total;
             let mut add = |score: u32, mut hit: Value| {
                 total += 1;
@@ -290,15 +333,28 @@ impl Search {
             };
             if let Some(matcher) = &matcher {
                 for (field, text) in [("title", &s.title), ("summary", &s.summary)] {
+                    if !clean_meta {
+                        continue;
+                    }
                     if let Some((score, mut hit)) = matcher.evidence(text, None) {
                         hit["field"] = json!(field);
                         add(score, hit);
                     }
                 }
                 visit_messages(tx, &s.id, |i, m: Message| {
+                    let transient = excluded.contains(m.id.as_str());
+                    if (self.quality == Quality::Default && transient)
+                        || (self.quality == Quality::Transient && !transient)
+                    {
+                        return true;
+                    }
                     let sim = vector.and_then(|v| v.message_match(&s.project, &m, min));
                     if let Some((score, mut hit)) = matcher.evidence(&m.content, sim) {
                         hit["field"] = json!("message");
+                        hit["quality"] = json!(turns
+                            .iter()
+                            .find(|t| t.ids.contains(&m.id))
+                            .map_or("uncertain", |t| t.quality.as_str()));
                         hit["role"] = json!(m.role);
                         hit["message_id"] = json!(m.id);
                         hit["created_at"] = json!(m.created_at);
@@ -307,7 +363,31 @@ impl Search {
                     }
                     true
                 })?;
-                if hybrid {
+                if hybrid && self.quality != Quality::Transient {
+                    for insight in insights.iter().filter(|i| i.project == s.project) {
+                        if reported.contains(&insight.id)
+                            || !active.iter().any(|m| {
+                                self.matches(m)
+                                    && insight.evidence.iter().any(|e| e.memory_id == m.id)
+                            })
+                        {
+                            continue;
+                        }
+                        if let Some((score, mut hit)) = matcher
+                            .evidence(&format!("{} {}", insight.title, insight.summary), None)
+                        {
+                            reported.insert(insight.id.clone());
+                            hit["field"] = json!("insight");
+                            hit["generated"] = json!(true);
+                            hit["insight_id"] = json!(insight.id);
+                            hit["source_sessions"] = json!(insight
+                                .evidence
+                                .iter()
+                                .map(|e| &e.session_id)
+                                .collect::<Vec<_>>());
+                            add(score.min(2950), hit);
+                        }
+                    }
                     for m in active.iter().filter(|m| self.matches(m)) {
                         let sim = vector
                             .and_then(|v| v.memory_similarity(m, min))

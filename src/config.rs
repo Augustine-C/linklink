@@ -46,7 +46,7 @@ fn default_host() -> String {
 }
 
 fn default_port() -> u16 {
-    3320
+    13320
 }
 
 fn default_debounce_secs() -> u64 {
@@ -54,7 +54,7 @@ fn default_debounce_secs() -> u64 {
 }
 
 fn default_auto_check_updates() -> bool {
-    true
+    false
 }
 
 fn default_llm_base_url() -> String {
@@ -118,7 +118,7 @@ impl Config {
         }
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join(".linklink")
+            .join(".linklink-codex-dreaming-preview")
     }
 
     pub fn load(data_dir: &Path) -> Self {

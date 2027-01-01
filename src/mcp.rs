@@ -80,6 +80,7 @@ fn tool_definitions() -> Value {
                         "type": "integer",
                         "description": "返回条数上限，默认 8，最大 30"
                     },
+                    "include_hidden":{"type":"boolean","default":false,"description":"同时查询人工确认隐藏的记忆"},
                     "include_sessions": {
                         "type": "boolean",
                         "description": "是否同时搜索历史会话摘要，默认 true"
@@ -100,7 +101,7 @@ fn tool_definitions() -> Value {
                     },
                     "target": {
                         "type": "string",
-                        "enum": ["memory", "session"],
+                        "enum": ["memory", "session", "insight"],
                         "description": "可选：指定查询记忆还是会话；省略时按 ID 自动判断"
                     }
                 }
@@ -180,6 +181,7 @@ async fn handle_tool_call(
                 params.push(("project", project.to_string()));
             }
 
+            if args["include_hidden"] == true { params.push(("include_hidden","true".into())); }
             let mem_resp: Value = http
                 .get(format!("{}/api/memories", base_url))
                 .query(&params)
@@ -236,6 +238,11 @@ async fn handle_tool_call(
                 }
             }
 
+            if let Some(insights)=mem_resp["insights"].as_array(){
+                for i in insights {
+                    out.push_str(&format!("\n[自动归纳 · 请核实来源] {} {} (id: {}, 项目: {})\n",i["title"],i["summary"],i["id"],i["project"]));
+                }
+            }
             if include_sessions && !query.trim().is_empty() {
                 let mut s_params = vec![("q", query.to_string()), ("limit", "5".to_string())];
                 if !project.is_empty() {
@@ -281,12 +288,12 @@ async fn handle_tool_call(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "缺少必需参数 id".to_string())?;
             let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("");
-            let is_memory = if target == "memory" {
+            let is_memory = if target == "memory" || target=="insight" {
                 true
             } else if target == "session" {
                 false
             } else {
-                id.starts_with("mem_")
+                id.starts_with("mem_") || id.starts_with("ins_")
             };
 
             let url = if is_memory {

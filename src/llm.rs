@@ -94,6 +94,14 @@ pub struct LlmClient {
 }
 
 impl LlmClient {
+    pub(crate) fn for_dream(cfg: LlmConfig) -> Result<Self, String> {
+        let http = reqwest::Client::builder().no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15)).build()
+            .map_err(|_| "无法创建整理客户端".to_string())?;
+        Ok(Self { http, cfg, exact_max_tokens: true })
+    }
+
     pub fn new(cfg: LlmConfig) -> Self {
         let http = reqwest::Client::builder()
             .no_proxy()

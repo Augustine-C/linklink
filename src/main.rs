@@ -50,7 +50,7 @@ struct Cli {
 enum Commands {
     /// 启动本地记忆守护进程（无界面后台模式，供插件与 MCP 调用）
     Serve {
-        /// 覆盖监听端口（默认读取 config.toml 或 3320）
+        /// 覆盖监听端口（默认读取 config.toml 或 13320）
         #[arg(short, long)]
         port: Option<u16>,
     },
@@ -67,9 +67,9 @@ enum Commands {
     Install,
     /// 从 OpenCode 卸载插件与 MCP 注册（保留本地记忆数据）
     Uninstall,
-    /// 从本机历史会话（OpenCode v2 / Grok Build / 通用 JSON）只读导入
+    /// 从本机历史会话（OpenCode v2 / Grok Build / Codex / 通用 JSON）只读导入
     Import {
-        /// 来源：all | opencode | grok_build | json
+        /// 来源：all | opencode | grok_build | codex | json
         #[arg(short, long, default_value = "all")]
         source: String,
         /// 仅导入最近 N 天内更新的会话（不填表示全部）
@@ -84,6 +84,9 @@ enum Commands {
         /// 自定义 Grok Build 目录（默认 ~/.grok）
         #[arg(long)]
         grok_home: Option<String>,
+        /// Codex 数据目录（默认 CODEX_HOME 或 ~/.codex）
+        #[arg(long)]
+        codex_home: Option<String>,
         /// 仅扫描展示数量，不写入数据库
         #[arg(long)]
         dry_run: bool,
@@ -178,6 +181,7 @@ fn main() {
             file,
             opencode_db,
             grok_home,
+            codex_home,
             dry_run,
         }) => {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -187,6 +191,7 @@ fn main() {
                 file,
                 opencode_db,
                 grok_home,
+                codex_home,
                 dry_run,
             ));
         }
@@ -233,9 +238,12 @@ pub async fn run_serve_fallible(
         }
     };
 
+    store.check_provider(&config)?;
     let memories = store.list_memories().unwrap_or_default();
     let sessions = store.list_sessions().unwrap_or_default();
-    let search = Arc::new(RwLock::new(SearchIndex::rebuild(memories, sessions)));
+    let mut index = SearchIndex::rebuild(memories, sessions);
+    index.hidden = store::dream::hidden(&store.read()?)?;
+    let search = Arc::new(RwLock::new(index));
     let (events, _) = broadcast::channel(256);
     let worker_notify = Arc::new(Notify::new());
     let import_manager = Arc::new(ImportManager::new());
@@ -277,6 +285,7 @@ pub async fn run_serve_fallible(
     }
 
     extractor::spawn_worker(state.clone());
+    store::dream::spawn(state.clone());
 
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
@@ -318,6 +327,7 @@ async fn run_import_cli(
     file: Option<PathBuf>,
     opencode_db: Option<String>,
     grok_home: Option<String>,
+    codex_home: Option<String>,
     dry_run: bool,
 ) {
     let data_dir = Config::data_dir();
@@ -340,6 +350,7 @@ async fn run_import_cli(
         since_ms,
         opencode_db_path: opencode_db,
         grok_home,
+        codex_home,
         opencode_url: None,
     };
 
@@ -368,6 +379,7 @@ async fn run_import_cli(
                 &search,
                 &events,
                 norm,
+                None,
                 (idx as i64) * 2500,
                 true,
             ) {
@@ -380,7 +392,7 @@ async fn run_import_cli(
         return;
     }
 
-    let scan = mgr.scan(&store, &filter);
+    let scan = mgr.scan(&store, &filter, &source);
     for s in &scan.sources {
         println!(
             "- {} ({}): 发现 {} 条，新增 {} 条，已导入 {} 条 {}",
@@ -398,7 +410,7 @@ async fn run_import_cli(
     }
 
     let selected: Vec<String> = match source.as_str() {
-        "all" => vec!["opencode".to_string(), "grok_build".to_string()],
+        "all" => vec!["opencode".to_string(), "grok_build".to_string(), "codex".to_string()],
         other => vec![other.to_string()],
     };
 
@@ -413,15 +425,21 @@ async fn run_import_cli(
     let mut imported = 0usize;
     let mut skipped = 0usize;
     let mut failed = 0usize;
+    let cx = import::codex::CodexAdapter::new(&filter);
     for src in selected {
         let items = match src.as_str() {
             "opencode" => import::SessionAdapter::discover(&oc, &filter).unwrap_or_default(),
+            "codex" => import::SessionAdapter::discover(&cx, &filter).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }),
             "grok_build" => import::SessionAdapter::discover(&gb, &filter).unwrap_or_default(),
             _ => vec![],
         };
         for item in items {
             let norm = match item.source.as_str() {
                 "opencode" => import::SessionAdapter::read_session(&oc, &item),
+                "codex" => import::SessionAdapter::read_session(&cx, &item),
                 "grok_build" => import::SessionAdapter::read_session(&gb, &item),
                 _ => continue,
             };
@@ -432,6 +450,7 @@ async fn run_import_cli(
                         &search,
                         &events,
                         n,
+                        Some(&item),
                         (imported as i64) * 2500,
                         true,
                     ) {

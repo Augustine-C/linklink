@@ -1,0 +1,6 @@
+{"ordinal":7,"timestamp":"2026-04-01T00:00:05Z","type":"session_meta","payload":{"id":"child","session_id":"parent","cwd":"C:\\src\\sample","history_base":{"thread_id":"physical","end_ordinal_exclusive":7}}}
+{"ordinal":8,"timestamp":"2026-04-01T00:00:00Z","type":"session_meta","payload":{"id":"parent","cwd":"/other"}}
+{"ordinal":9,"timestamp":"2026-04-01T00:00:05Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"hidden"}]}}
+{"ordinal":10,"timestamp":"2026-04-01T00:00:05Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for hidden"},{"type":"input_text","text":"<environment_context>hidden"}]}}
+{"ordinal":11,"timestamp":"2026-04-01T00:00:06Z","type":"event_msg","payload":{"type":"user_message","message":"继续"}}
+{"ordinal":11,"timestamp":"2026-04-01T00:00:06Z","type":"event_msg","payload":{"type":"user_message","message":"继续"}}

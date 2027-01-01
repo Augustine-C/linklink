@@ -1,3 +1,4 @@
+pub mod codex;
 pub mod generic_json;
 pub mod grok_build;
 pub mod opencode;
@@ -18,6 +19,7 @@ use tokio::sync::{broadcast, Notify};
 pub struct ScanFilter {
     pub since_ms: Option<i64>,
     pub opencode_db_path: Option<String>,
+    pub codex_home: Option<String>,
     pub grok_home: Option<String>,
     pub opencode_url: Option<String>,
 }
@@ -142,17 +144,35 @@ impl ImportManager {
         false
     }
 
-    pub fn scan(&self, store: &Store, filter: &ScanFilter) -> ScanResult {
+    pub fn scan(&self, store: &Store, filter: &ScanFilter, source: &str) -> ScanResult {
+        let mut sources = Vec::new();
+        if matches!(source, "all" | "opencode") {
+            sources.push(Self::scan_opencode(store, filter));
+        }
+        if matches!(source, "all" | "grok_build") {
+            sources.push(Self::scan_grok(store, filter));
+        }
+        if matches!(source, "all" | "codex") {
+            let cx = codex::CodexAdapter::new(filter);
+            sources.push(scan_one_adapter(
+                &cx, store, filter, cx.detected_path(),
+                Some("只读扫描 .codex 下的 sessions 和 archived_sessions。标记 [partial] 表示历史不完整。".into()),
+            ));
+        }
+        let total_new = sources.iter().map(|s| s.new_count).sum();
+        let total_found = sources.iter().map(|s| s.total_found).sum();
+        ScanResult {
+            sources,
+            total_new,
+            total_found,
+        }
+    }
+
+    fn scan_opencode(store: &Store, filter: &ScanFilter) -> SourceScanSummary {
         let oc_adapter = opencode::OpenCodeAdapter::new(
             filter.opencode_db_path.as_ref().map(PathBuf::from),
             filter.opencode_url.clone(),
         );
-        let gb_adapter = grok_build::GrokBuildAdapter::new(
-            filter.grok_home.as_ref().map(PathBuf::from),
-        );
-
-        let mut sources = Vec::new();
-
         let oc_candidates = oc_adapter.candidate_db_paths();
         let oc_path = oc_adapter.find_existing_db();
         let oc_note = match &oc_path {
@@ -162,14 +182,19 @@ impl ImportManager {
                 paths::display_list(&oc_candidates)
             ),
         };
-        let oc_summary = scan_one_adapter(
+        scan_one_adapter(
             &oc_adapter,
             store,
             filter,
             oc_path.as_ref().map(|p| p.to_string_lossy().to_string()),
             Some(oc_note),
+        )
+    }
+
+    fn scan_grok(store: &Store, filter: &ScanFilter) -> SourceScanSummary {
+        let gb_adapter = grok_build::GrokBuildAdapter::new(
+            filter.grok_home.as_ref().map(PathBuf::from),
         );
-        sources.push(oc_summary);
 
         let gb_det = gb_adapter.detect();
         let daemon_stats: Vec<grok_daemon::DaemonScan> = gb_det
@@ -223,22 +248,13 @@ impl ImportManager {
             .or(gb_det.home_without_sessions.as_ref())
             .map(|p| p.to_string_lossy().to_string());
         let _ = gb_found;
-        let gb_summary = scan_one_adapter(
+        scan_one_adapter(
             &gb_adapter,
             store,
             filter,
             gb_detected,
             Some(gb_note),
-        );
-        sources.push(gb_summary);
-
-        let total_new = sources.iter().map(|s| s.new_count).sum();
-        let total_found = sources.iter().map(|s| s.total_found).sum();
-        ScanResult {
-            sources,
-            total_new,
-            total_found,
-        }
+        )
     }
 
     pub fn ingest_normalized(
@@ -246,6 +262,7 @@ impl ImportManager {
         search: &Arc<RwLock<SearchIndex>>,
         events: &broadcast::Sender<LiveEvent>,
         norm: NormalizedSession,
+        discovery: Option<&DiscoveredSession>,
         job_delay_ms: i64,
         queue_extraction: bool,
     ) -> Result<bool, String> {
@@ -253,8 +270,18 @@ impl ImportManager {
             return Ok(false);
         }
 
+        // Generic JSON can claim any source or message ID. Only a native
+        // discovery snapshot may reconcile previously imported rollout rows.
+        let fingerprint = discovery.filter(|item| item.source == "codex")
+            .map(|item| item.locator.clone());
+        let rollout = fingerprint.is_some();
         if let Some(existing) = store.get_imported_entry(&norm.source, &norm.external_id)? {
-            if existing.updated_at >= norm.updated_at && existing.message_count >= norm.messages.len() {
+            let unchanged = if rollout {
+                existing.fingerprint == fingerprint
+            } else {
+                existing.updated_at >= norm.updated_at && existing.message_count >= norm.messages.len()
+            };
+            if unchanged {
                 return Ok(false);
             }
         }
@@ -271,24 +298,36 @@ impl ImportManager {
         );
 
         let mut stored_count = 0usize;
-        for msg in &norm.messages {
+        let mut batch = Vec::new();
+        for (position, msg) in norm.messages.iter().enumerate() {
             let clean = redact(&msg.content);
             if clean.trim().is_empty() {
                 continue;
             }
             let m = Message {
-                id: new_id("msg"),
+                id: if rollout {
+                    use sha2::{Digest, Sha256};
+                    let hash = Sha256::digest(format!("{session_id}:{:?}", msg.external_id));
+                    format!("msg_rollout_{position:012}_{hash:x}")
+                } else {
+                    new_id("msg")
+                },
                 session_id: session_id.clone(),
                 role: msg.role.clone(),
                 content: clean,
                 external_id: msg.external_id.clone(),
                 created_at: msg.created_at,
             };
-            if store.append_message(&m)? {
+            if rollout {
+                batch.push(m);
+            } else if store.append_message(&m)? {
                 stored_count += 1;
             }
         }
 
+        if rollout {
+            stored_count = store.sync_rollout(&session_id, &batch)?;
+        }
         let total_msgs = store.list_session_messages(&session_id)?.len();
         let session = Session {
             id: session_id.clone(),
@@ -317,6 +356,7 @@ impl ImportManager {
             updated_at: norm.updated_at,
             message_count: norm.messages.len(),
             imported_at: now,
+            fingerprint,
         })?;
 
         if queue_extraction && stored_count > 0 {
@@ -394,9 +434,14 @@ impl ImportManager {
                 filter.grok_home.as_ref().map(PathBuf::from),
             );
 
+            let cx = codex::CodexAdapter::new(&filter);
             for src in &selected_sources {
                 let items = match src.as_str() {
                     "opencode" => oc_adapter.discover(&filter).unwrap_or_default(),
+                    "codex" => match cx.discover(&filter) {
+                        Ok(items) => items,
+                        Err(e) => return mgr.fail_run(&events, e),
+                    },
                     "grok_build" => gb_adapter.discover(&filter).unwrap_or_default(),
                     _ => vec![],
                 };
@@ -431,10 +476,11 @@ impl ImportManager {
 
                 let norm_res = if let Some(n) = norm_opt {
                     Ok(n)
-                } else if let Some(disc) = disc_opt {
+                } else if let Some(disc) = disc_opt.as_ref() {
                     match disc.source.as_str() {
-                        "opencode" => oc_adapter.read_session(&disc),
-                        "grok_build" => gb_adapter.read_session(&disc),
+                        "opencode" => oc_adapter.read_session(disc),
+                        "codex" => cx.read_session(disc),
+                        "grok_build" => gb_adapter.read_session(disc),
                         _ => Err(format!("未知来源: {}", disc.source)),
                     }
                 } else {
@@ -449,6 +495,7 @@ impl ImportManager {
                             &search,
                             &events,
                             norm,
+                            disc_opt.as_ref(),
                             delay_ms,
                             true,
                         ) {
@@ -545,7 +592,12 @@ fn scan_one_adapter(
             let mut already = 0usize;
             for item in &mut items {
                 if let Ok(Some(entry)) = store.get_imported_entry(&item.source, &item.external_id) {
-                    if entry.updated_at >= item.updated_at {
+                    let unchanged = if item.source == "codex" {
+                        entry.fingerprint.as_ref() == Some(&item.locator)
+                    } else {
+                        entry.updated_at >= item.updated_at
+                    };
+                    if unchanged {
                         item.already_imported = true;
                         already += 1;
                     }
@@ -615,8 +667,8 @@ mod tests {
             ],
         };
 
-        assert!(ImportManager::ingest_normalized(&store, &search, &events, norm.clone(), 0, true).unwrap());
-        assert!(!ImportManager::ingest_normalized(&store, &search, &events, norm, 0, true).unwrap());
+        assert!(ImportManager::ingest_normalized(&store, &search, &events, norm.clone(), None, 0, true).unwrap());
+        assert!(!ImportManager::ingest_normalized(&store, &search, &events, norm, None, 0, true).unwrap());
 
         let sessions = store.list_sessions().unwrap();
         assert_eq!(sessions.len(), 1);

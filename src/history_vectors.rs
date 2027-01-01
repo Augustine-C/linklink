@@ -79,7 +79,11 @@ fn collect(store: &Store, project: &str) -> Result<Vec<(String, String)>, String
         .into_iter()
         .filter(|s| s.project == project)
     {
-        for m in store.list_session_messages(&s.id)?.into_iter().rev() {
+        let messages = store.list_session_messages(&s.id)?;
+        let turns = store.dream_turns(&s, &messages)?;
+        let excluded = crate::store::dream::transient_ids(&turns);
+        for m in messages.into_iter().rev() {
+            if excluded.contains(m.id.as_str()) { continue; }
             if m.session_id != s.id || !matches!(m.role.as_str(), "user" | "assistant") {
                 continue;
             }
@@ -117,7 +121,8 @@ impl Runtime {
 
     async fn refresh(&self, p: &Arc<Provider>, store: Arc<Store>, project: &str) -> bool {
         let scope = project.to_owned();
-        let Ok(Ok(texts)) = tokio::task::spawn_blocking(move || collect(&store, &scope)).await
+        let source = store.clone();
+        let Ok(Ok(texts)) = tokio::task::spawn_blocking(move || collect(&source, &scope)).await
         else {
             return false;
         };
@@ -146,6 +151,7 @@ impl Runtime {
             if !self.same_provider(p) {
                 return false;
             }
+            let _activity = store.dream.busy(false);
             let Some(v) = p.embed(&text).await else {
                 return false;
             };

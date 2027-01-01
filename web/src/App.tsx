@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { shouldShowEmptyImportPrompt } from './emptyPrompt';
 import { DetailCard } from './components/DetailCard';
+import { Dreaming, withInsights, type Insight } from './components/Dreaming';
 import { GraphCanvas } from './components/GraphCanvas';
 import { ImportModal } from './components/ImportModal';
 import { ListView } from './components/ListView';
@@ -76,6 +77,9 @@ export default function App() {
   const [importOpen, setImportOpen] = useState(false);
   const [graphLoaded, setGraphLoaded] = useState(false);
   const [backendDown, setBackendDown] = useState(() => Boolean((window as unknown as { __linklinkBackendDown?: boolean }).__linklinkBackendDown));
+  const [dreamFocus,setDreamFocus] = useState<string|null>(null);
+  const [topics,setTopics] = useState<Insight[]|null>(null);
+  const canvasGraph=useMemo(()=>topics&&!demoMode&&!semanticOnly?withInsights(graph,topics):graph,[graph,topics,demoMode,semanticOnly]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [controlsExpanded, setControlsExpanded] = useState(false);
   const controlsRef = useRef<HTMLDivElement | null>(null);
@@ -210,6 +214,7 @@ export default function App() {
         ) {
           fetchHealth();
           if (!demoMode && ['memory_updated', 'vectors_updated'].includes(payload.type)) {
+            setTopics(null);
             fetchGraph();
           }
         }
@@ -298,6 +303,7 @@ export default function App() {
         return;
       }
       setDetail(null);
+      if(node.id.startsWith('ins_')){setDreamFocus(node.id);return}
       setSelectedNodeId(node.id);
 
       // Expand chain centered on clicked node
@@ -382,7 +388,7 @@ export default function App() {
       {/* Main Full-Bleed Canvas or List View */}
       {viewMode === 'graph' ? (
         <GraphCanvas
-          graph={graph}
+          graph={canvasGraph}
           queryResult={queryResult}
           selectedId={selectedNodeId}
           kindFilter={kindFilter}
@@ -390,7 +396,7 @@ export default function App() {
           onSelectNode={handleSelectNode}
           cameraAction={cameraAction}
           chainLayout={chainLayout}
-          paused={settingsOpen || importOpen}
+          paused={settingsOpen || importOpen || dreamFocus!==null}
         />
       ) : (
         <ListView
@@ -526,6 +532,9 @@ export default function App() {
             演示
           </button>
 
+          {!demoMode && <button onClick={()=>setDreamFocus('')} title="记忆整理" aria-label="记忆整理" className="v3-btn rounded-xl p-1.5 cursor-pointer inline-flex items-center gap-1 text-xs">
+            <Moon className="w-4 h-4"/><span className="hidden xl:inline">整理</span>
+          </button>}
           <button
             onClick={() => openSettings('model')}
             aria-label="设置"
@@ -779,7 +788,7 @@ export default function App() {
               欢迎使用连连看 · linklink
             </h1>
             <p className="text-sm text-slate-500 leading-relaxed mb-6">
-              你的本地记忆库目前还是空的。你可以导入本机 OpenCode / Grok Build 的历史会话，或先开启内置演示数据体验关系图谱的连线高亮效果。
+              你的本地记忆库目前还是空的。你可以导入本机 OpenCode / Grok Build / Codex 的历史会话，或先开启内置演示数据体验关系图谱的连线高亮效果。
             </p>
             <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5">
               <button
@@ -825,6 +834,13 @@ export default function App() {
         }}
       />
 
+      {dreamFocus!==null&&!demoMode&&<Dreaming focus={dreamFocus} close={()=>setDreamFocus(null)}
+        show={!!topics} onGraph={(show,items)=>{setTopics(show?items:null);setSemanticOnly(false);setViewMode('graph');setQuery('');setQueryResult(null)}}
+        onSource={id=>{
+          const node=graph.nodes.find(n=>n.id===id);
+          if(node){setDreamFocus(null);handleSelectNode(node)}
+          else {setSemanticOnly(false);setProjectFilter(null)}
+        }} />}
       {/* Settings Modal */}
       <SettingsModal
         open={settingsOpen}

@@ -192,7 +192,7 @@ pub fn run_install() -> Result<(), String> {
         println!("   - 原配置已备份至: {}", b.display());
     }
     println!("\n重启 OpenCode 即可自动采集会话并提供 MCP 记忆查询。");
-    println!("直接运行 linklink 可打开本地服务与网页界面（默认 http://127.0.0.1:3320）。");
+    println!("直接运行 linklink 可打开本地服务与网页界面（默认 http://127.0.0.1:13320）。");
     Ok(())
 }
 
@@ -239,7 +239,7 @@ mod tests {
     #[test]
     fn strips_jsonc_comments_and_trailing_commas() {
         let raw = r#"{
-            // comment with url http://127.0.0.1:3320
+            // comment with url http://127.0.0.1:13320
             "theme": "dark",
             /* multi-line
                comment */

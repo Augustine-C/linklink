@@ -20,9 +20,9 @@ use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};
 
 use crate::lifecycle::{self, InstanceDecision, LaunchFlags};
 
-const MUTEX_NAME: &str = "Local\\LinkLinkDesktopWindowMutex\0";
+const MUTEX_NAME: &str = "Local\\LinkLinkPreviewDesktopWindowMutex\0";
 static SINGLETON_HANDLE: AtomicIsize = AtomicIsize::new(0);
-const FOCUS_EVENT_NAME: &str = "Local\\LinkLinkFocusWindowEvent\0";
+const FOCUS_EVENT_NAME: &str = "Local\\LinkLinkPreviewFocusWindowEvent\0";
 
 #[derive(Debug)]
 enum UserEvent {
@@ -132,7 +132,7 @@ fn show_native_error(msg: &str) {
         MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
     };
     let text = to_wide(&format!("{msg}\0"));
-    let caption = to_wide("连连看 · linklink\0");
+    let caption = to_wide("连连看 · Codex + Dreaming Preview\0");
     unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
@@ -151,7 +151,7 @@ fn offline_page_html(base_url: &str, _ok: bool) -> String {
     format!(
         r##"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>连连看 · linklink</title>
+<title>连连看 · Codex + Dreaming Preview</title>
 <style>
   :root {{ color-scheme: light dark; }}
   body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
@@ -386,7 +386,7 @@ pub fn run_desktop_app(port_override: Option<u16>, launch: LaunchFlags) {
 
     let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(tray_menu))
-        .with_tooltip("连连看 (linklink) — 本地 Agent 记忆图谱")
+        .with_tooltip("连连看 (Preview) — 本地 Agent 记忆图谱")
         .with_icon(create_tray_icon_rgba())
         .build()
         .ok();
@@ -413,7 +413,7 @@ pub fn run_desktop_app(port_override: Option<u16>, launch: LaunchFlags) {
     }));
 
     let mut window_builder = WindowBuilder::new()
-        .with_title("连连看 · linklink")
+        .with_title("连连看 · Codex + Dreaming Preview")
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(900.0, 620.0))
         .with_visible(true);

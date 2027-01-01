@@ -1,6 +1,6 @@
 [package]
 name = "linklink"
-version = "0.4.13"
+version = "0.4.13-codex-dreaming.1"
 edition = "2021"
 description = "连连看 (linklink) - 纯 Rust 本地 Agent 记忆服务与关系图谱桌面应用"
 
@@ -42,6 +42,8 @@ tray-icon = "0.20"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
     "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
